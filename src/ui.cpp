@@ -50,14 +50,15 @@ protected:
         const int alpha = cfg::int_("select_mask_alpha");
         p.fillRect(rect(), QColor(0, 0, 0, alpha));
         const QRect r = selRect();
-        if (selecting_ && !r.isNull()) {
+        if ((selecting_ || accepted_) && !r.isNull()) {
             p.drawPixmap(r, pix_,
                          QRectF(r.x() * dpr, r.y() * dpr,
                                 r.width() * dpr, r.height() * dpr));
             p.setPen(QPen(QColor(QString::fromStdString(cfg::str("select_border_color"))), 2));
             p.drawRect(r);
-            const QString label = QStringLiteral("%1 × %2")
-                                      .arg(r.width()).arg(r.height());
+            const QString label = accepted_
+                ? QStringLiteral("正在识别…")
+                : QStringLiteral("%1 × %2").arg(r.width()).arg(r.height());
             const QFontMetrics fm = p.fontMetrics();
             const int tw = fm.horizontalAdvance(label) + 8;
             const int th = fm.height();
@@ -70,7 +71,7 @@ protected:
     }
 
     void mousePressEvent(QMouseEvent* ev) override {
-        if (ev->button() == Qt::LeftButton) {
+        if (!accepted_ && ev->button() == Qt::LeftButton) {
             start_ = ev->position().toPoint();
             cur_ = start_;
             selecting_ = true;
@@ -87,20 +88,24 @@ protected:
 
     void mouseReleaseEvent(QMouseEvent* ev) override {
         if (ev->button() == Qt::LeftButton && selecting_) {
+            cur_ = ev->position().toPoint();
             selecting_ = false;
             const QRect r = selRect();
             const int min = cfg::int_("select_min_size");
             if (r.width() >= min && r.height() >= min) {
+                accepted_ = true;
+                setCursor(Qt::WaitCursor);
+                update();
                 emit owner_->selected(r);
-            } else {
-                emit owner_->cancelled();  // 太小视为取消
+                return;
             }
+            emit owner_->cancelled();  // 太小视为取消
             close();
         }
     }
 
     void keyPressEvent(QKeyEvent* ev) override {
-        if (ev->key() == Qt::Key_Escape) {
+        if (!accepted_ && ev->key() == Qt::Key_Escape) {
             emit owner_->cancelled();
             close();
         }
@@ -116,6 +121,7 @@ private:
     QPoint start_;
     QPoint cur_;
     bool selecting_ = false;
+    bool accepted_ = false;
 };
 
 Selector::Selector(const QPixmap& pix, QObject* parent)

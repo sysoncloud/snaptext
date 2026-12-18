@@ -41,6 +41,7 @@ constexpr const char* kService = "org.freedesktop.portal.Desktop";
 constexpr const char* kPath = "/org/freedesktop/portal/desktop";
 constexpr const char* kIface = "org.freedesktop.portal.GlobalShortcuts";
 constexpr const char* kReqIface = "org.freedesktop.portal.Request";
+constexpr const char* kConnectionName = "snaptext-global-shortcuts";
 constexpr const char* kAppId = "io.github.a2heng.snaptext";
 
 // portal 端 Response 信号路径 = {bus 唯一名去前导 ':'、':.'→'_'}/{token}
@@ -58,16 +59,26 @@ public:
     GlobalShortcutsBackend(std::string triggerImg, std::string triggerOcr,
                            std::function<void()> onImgPress,
                            std::function<void()> onOcrPress)
-        : onImgPress_(std::move(onImgPress)),
+        : connection_(QString::fromLatin1(kConnectionName)),
+          onImgPress_(std::move(onImgPress)),
           onOcrPress_(std::move(onOcrPress)),
           triggerImg_(QString::fromStdString(triggerImg)),
           triggerOcr_(QString::fromStdString(triggerOcr)) {
         if (triggerImg_.isEmpty() && triggerOcr_.isEmpty()) return;
+        // Registry.Register 必须是此连接上的首个 portal 调用。Qt 可能已通过
+        // 默认会话连接读取桌面设置，因此为全局热键单独连接。
+        connection_ = QDBusConnection::connectToBus(QDBusConnection::SessionBus,
+                                                    QString::fromLatin1(kConnectionName));
+        if (!connection_.isConnected()) {
+            qWarning("无法连接全局快捷键 D-Bus: %s",
+                     qPrintable(connection_.lastError().message()));
+            return;
+        }
         qDBusRegisterMetaType<ShortcutEntry>();
         qDBusRegisterMetaType<QList<ShortcutEntry>>();
         // 触发信号由 portal 服务在 GlobalShortcuts 接口发出，用不带签名的
         // connect 订阅（带签名同样会静默失效，见 AGENTS.md）
-        QDBusConnection::sessionBus().connect(
+        connection_.connect(
             QString::fromLatin1(kService), QString::fromLatin1(kPath),
             QString::fromLatin1(kIface), QStringLiteral("Activated"),
             this, SLOT(onActivated(QDBusObjectPath, QString, qulonglong, QVariantMap)));
@@ -75,10 +86,7 @@ public:
     }
 
     ~GlobalShortcutsBackend() override {
-        QDBusConnection::sessionBus().disconnect(
-            QString::fromLatin1(kService), QString::fromLatin1(kPath),
-            QString::fromLatin1(kIface), QStringLiteral("Activated"),
-            this, SLOT(onActivated(QDBusObjectPath, QString, qulonglong, QVariantMap)));
+        QDBusConnection::disconnectFromBus(QString::fromLatin1(kConnectionName));
     }
 
     bool ok() const override { return ok_; }
@@ -126,7 +134,7 @@ private:
             QStringLiteral("org.freedesktop.host.portal.Registry"), QStringLiteral("Register"));
         QVariantMap opts;
         call.setArguments({ QVariant(QString::fromLatin1(kAppId)), QVariant(opts) });
-        QDBusMessage reply = QDBusConnection::sessionBus().call(call, QDBus::BlockWithGui, 10000);
+        QDBusMessage reply = connection_.call(call, QDBus::BlockWithGui, 10000);
         if (reply.type() == QDBusMessage::ErrorMessage) {
             qWarning("portal Registry.Register 失败: %s", qPrintable(reply.errorMessage()));
             return;
@@ -138,8 +146,8 @@ private:
         cur_ = kCreate;
         const QString token = QStringLiteral("sess_%1")
                                   .arg(QRandomGenerator::global()->generate(), 8, 16, QLatin1Char('0'));
-        const QString handle = requestPath(QDBusConnection::sessionBus().baseService(), token);
-        if (!QDBusConnection::sessionBus().connect(
+        const QString handle = requestPath(connection_.baseService(), token);
+        if (!connection_.connect(
                 QString::fromLatin1(kService), handle, QString::fromLatin1(kReqIface),
                 QStringLiteral("Response"), this, SLOT(onResponse(uint, QVariantMap)))) {
             qWarning("portal CreateSession connect 失败");
@@ -154,7 +162,7 @@ private:
             QString::fromLatin1(kService), QString::fromLatin1(kPath),
             QString::fromLatin1(kIface), QStringLiteral("CreateSession"));
         call.setArguments({ QVariant(opts) });
-        QDBusMessage reply = QDBusConnection::sessionBus().call(call, QDBus::BlockWithGui, 10000);
+        QDBusMessage reply = connection_.call(call, QDBus::BlockWithGui, 10000);
         if (reply.type() == QDBusMessage::ErrorMessage) {
             qWarning("CreateSession 失败: %s", qPrintable(reply.errorMessage()));
             return;
@@ -185,7 +193,7 @@ private:
             QString::fromLatin1(kIface), QStringLiteral("BindShortcuts"));
         call.setArguments({ QVariant::fromValue(QDBusObjectPath(sessionHandle_)),
                             QVariant::fromValue(scs), QVariant(QString()), QVariant(opts) });
-        QDBusMessage reply = QDBusConnection::sessionBus().call(call, QDBus::BlockWithGui, 10000);
+        QDBusMessage reply = connection_.call(call, QDBus::BlockWithGui, 10000);
         if (reply.type() == QDBusMessage::ErrorMessage) {
             qWarning("BindShortcuts 失败: %s", qPrintable(reply.errorMessage()));
             return;
@@ -194,13 +202,14 @@ private:
         if (!reply.arguments().isEmpty()) {
             const QString actual = reply.arguments().first().value<QDBusObjectPath>().path();
             if (!actual.isEmpty()) {
-                QDBusConnection::sessionBus().connect(
+                connection_.connect(
                     QString::fromLatin1(kService), actual, QString::fromLatin1(kReqIface),
                     QStringLiteral("Response"), this, SLOT(onResponse(uint, QVariantMap)));
             }
         }
     }
 
+    QDBusConnection connection_;
     std::function<void()> onImgPress_, onOcrPress_;
     QString triggerImg_, triggerOcr_;
     QString sessionHandle_;

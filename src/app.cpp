@@ -209,7 +209,11 @@ void App::showSelector(Mode m) {
                          const QRect src(qRound(r.x() * dpr), qRound(r.y() * dpr),
                                          qRound(r.width() * dpr), qRound(r.height() * dpr));
                          QPixmap region = fullPix_->copy(src);
-                         selector_.reset();
+                         // Wayland 普通剪贴板只接受有焦点的客户端写入。
+                         // OCR 异步完成后再释放选区窗口。
+                         if (m != Mode::Ocr || session::type() != session::Wayland) {
+                             selector_.reset();
+                         }
                          fullPix_.reset();  // 释放全屏图，避免每次截图泄漏一个 QPixmap
                          handleRegion(region, m);
                      });
@@ -243,11 +247,10 @@ void App::handleRegion(const QPixmap& region, Mode m) {
     // OCR：后台线程推理，BGR 进内存（saveImgs=false 也不落盘）
     if (saveImgs) savePng(region, base);
     std::shared_ptr<cv::Mat> bgr = std::make_shared<cv::Mat>(qpixmapToBgr(region));
-    std::shared_ptr<OcrEngine> engine = ensureEngine();
-    workers_.push_back(std::thread([this, engine, bgr, base, saveImgs]() {
+    workers_.push_back(std::thread([this, bgr, base, saveImgs]() {
         QString text, err;
         try {
-            text = QString::fromUtf8(engine->recognize(*bgr).c_str());
+            text = QString::fromUtf8(ensureEngine()->recognize(*bgr).c_str());
         } catch (const std::exception& e) {
             err = QString::fromLocal8Bit(e.what());
         }
@@ -275,6 +278,7 @@ void App::onOcrDone(const QString& text, const QString& err, const QString& base
 }
 
 void App::finish() {
+    selector_.reset();
     busy_ = false;
     if (!pending_.empty()) {
         const Mode m = pending_.front();
